@@ -2,11 +2,12 @@
 //! program: the cases where the binary cannot know what the JavaScript would
 //! print, and so hands the invocation back before it looks any further.
 //!
-//! The commands' files start with `#!/usr/bin/env node`, and the hand-back
-//! starts them the same way (js_fallback `runtimes`): with the `node` on
-//! PATH, or with bun where there is none. Node reads nothing of the current
-//! directory. bun, which also stands in for node where `node` is a link to
-//! it, loads .env files, reads bunfig.toml, and reports on stderr a
+//! The commands' files start with `#!/usr/bin/env node`, and on Linux and
+//! macOS the hand-back starts them as the system does (js_fallback v6): with
+//! the `node` on PATH, and where there is none env says so, with exit code
+//! 127, as the command did before the port. Node reads nothing of the
+//! current directory. bun, which stands in for node where `node` is a link
+//! to it, loads .env files, reads bunfig.toml, and reports on stderr a
 //! package.json, tsconfig.json or jsconfig.json in the current directory or
 //! above it that it cannot parse, or whose fields are not of the kind it
 //! expects. Wherever the JavaScript might run under bun, any such file sends
@@ -53,9 +54,10 @@ pub fn environment_is_plain() -> bool {
 /// Whether the `node` that the command's `#!` line asks for is node itself:
 /// the first file called `node` on PATH that can be run, which is not a
 /// script, whose real name (after symbolic links) is `node`, and which, run,
-/// says it is not bun. Anything else (no node, a link to bun, a shim script,
-/// a hard link or a copy of bun under the name node) may run the JavaScript
-/// under bun.
+/// says it is not bun. Anything else (a link to bun, a shim script, a hard
+/// link or a copy of bun under the name node) may run the JavaScript under
+/// bun; with no node at all nothing runs it (env's report, see above), and
+/// that is not node either.
 pub fn runtime_is_node(cwd: &Path) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
