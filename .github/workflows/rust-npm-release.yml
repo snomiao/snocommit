@@ -5,7 +5,12 @@
 # that `bun i -g` / `npm i -g` gives working `chore`, `docs`, `feat`, `fix`,
 # `refactor` and `styles` commands.
 #
-# It does not publish. Releases still go through release.yml.
+# It does not publish. A release is release.yml: it calls this workflow with
+# the version semantic-release decided, so a release is built, proven and
+# install-tested by exactly what a pull request runs here (cargo test
+# included), and then publishes the packed result (artifact `npm-dist`) in a
+# job of its own. That job has to be in release.yml: npm's trusted publisher
+# names the workflow a release starts from.
 #
 # The pipeline lives in https://github.com/snomiao/rustify.
 
@@ -30,6 +35,26 @@ on:
         description: "Version to build, without a leading v (default: the version in rs/Cargo.toml)"
         required: false
         type: string
+  # release.yml's build.
+  workflow_call:
+    inputs:
+      version:
+        description: "Version to build, without a leading v (default: the version in rs/Cargo.toml)"
+        required: false
+        type: string
+      npm_tag:
+        description: "npm dist-tag the release is packed for"
+        required: false
+        default: latest
+        type: string
+      # rustify's template has this switch. Here it switches nothing: no job
+      # of this file publishes, whatever it says. The caller's own publish
+      # job does (see above).
+      publish:
+        description: "Unused: this workflow never publishes; release.yml's publish job does"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   # The crate's own tests (JavaScript's string rules, the scope's
@@ -49,6 +74,7 @@ jobs:
       manifest: rs/Cargo.toml
       bins: snocommit
       version: ${{ inputs.version }}
+      npm-tag: ${{ inputs.npm_tag || 'latest' }}
       # The commands' files are build products: dist/cli.js, copied to
       # dist/cli-<type>.js by postbuild.ts. --ignore-scripts keeps `prepare`
       # (lefthook install) out of the build.
