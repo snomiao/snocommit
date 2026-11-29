@@ -1,33 +1,173 @@
 name: Release
 
+# A release is decided by semantic-release from the commits on main, built
+# for every platform, install-tested, and only then tagged and published:
+#
+#   plan     the checks the release has always run (oxlint and oxfmt, build,
+#            tests), then: which version would this commit release?
+#            (semantic-release --dry-run; nothing is written)
+#   build    rust-npm-release.yml, as on a pull request, at that version:
+#            cargo test, the Rust `snocommit` for six platforms, the parity
+#            proof against the TypeScript, packed with dist/ and installed
+#            with bun and npm on Linux, macOS and Windows
+#   release  git tag + GitHub release (semantic-release, release.config.cjs;
+#            npmPublish was already false there)
+#   publish  npm: the six platform builds, then snocommit
+#   verify   install snocommit from npm on every OS and run it
+#
+# Only main releases. A push to any other branch runs plan's checks and stops.
+# "Run workflow" with `rehearse` runs plan and build only.
+#
+# If a job after `release` fails, use "Re-run failed jobs" on this run: the
+# version is already decided and publishing the same version twice is harmless.
+#
+# npm publishes through trusted publishing (no token): on npmjs.com,
+# snocommit → Settings → Trusted Publisher → GitHub Actions, repository
+# snomiao/snocommit, workflow release.yml. npm checks the workflow a release
+# starts from, which is this file. The build pipeline lives in
+# https://github.com/snomiao/rustify.
+
 on:
   push:
+  workflow_dispatch:
+    inputs:
+      rehearse:
+        description: "Plan, build, pack and install-test on every platform, but tag and publish nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
+  plan:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [22]
+    timeout-minutes: 20
+    permissions:
+      contents: write # semantic-release checks that it could push the tag
+    outputs:
+      version: ${{ steps.next.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # Packages come from the default registry. With registry-url set to
+      # https://npm.pkg.github.com/ and no token, `bun install` got 404 and
+      # 403 for every package.
       - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
         with:
-          registry-url: "https://npm.pkg.github.com/"
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v3
-        with:
-          node-version: ${{ matrix.node-version }}
-      - run: bun install
+          node-version: "22"
+      - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun fmt
       - run: bun run build
       - run: bun run test
-      - name: Release
+      - name: Next version (dry run)
+        id: next
+        if: github.ref == 'refs/heads/main'
+        shell: bash
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npx semantic-release --dry-run | tee semantic-release.log
+          # "The next release version is 1.3.3", or "There is no previous
+          # release, the next release version is 1.0.0"; no such line when
+          # there is nothing to release.
+          version="$(sed -nE 's/^.*\[semantic-release\].*next release version is ([0-9][0-9A-Za-z.+-]*)[[:space:]]*$/\1/p' semantic-release.log | tail -1)"
+          # The git tags start again below versions npm has had since 2022
+          # (1.4.0 to 1.8.1): such a version cannot be published again.
+          name="$(node -p 'require("./package.json").name')"
+          if [ -n "$version" ] && [ "$(npm view "$name@$version" version 2>/dev/null)" = "$version" ]; then
+            echo "::error::semantic-release would release $version, but npm already has $name@$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Next version: ${version:-none, nothing to release}"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.version != '' || inputs.rehearse
+    uses: ./.github/workflows/rust-npm-release.yml
+    with:
+      version: ${{ needs.plan.outputs.version || format('0.0.0-rehearsal.{0}', github.run_number) }}
+      npm_tag: latest
+
+  release:
+    needs: [plan, build]
+    if: needs.plan.outputs.version != '' && !inputs.rehearse
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # git tag + GitHub release
+      issues: write # semantic-release's comments, and its issue when it fails
+      pull-requests: write # semantic-release's comments
+    outputs:
+      version: ${{ steps.released.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      # Tags, writes the GitHub release (and CHANGELOG.md in this checkout,
+      # which nothing commits, as before). It does not publish to npm
+      # (npmPublish is false in release.config.cjs); the publish job does.
+      - name: Semantic release
+        env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GIT_AUTHOR_NAME: "snomiao"
           GIT_AUTHOR_EMAIL: "snomiao@gmail.com"
           GIT_COMMITTER_NAME: "snomiao"
           GIT_COMMITTER_EMAIL: "snomiao@gmail.com"
         run: npx semantic-release
+      - name: Confirm the release
+        id: released
+        env:
+          PLANNED: ${{ needs.plan.outputs.version }}
+        run: |
+          tags="$(git tag --points-at HEAD)"
+          if echo "$tags" | grep -qx "v$PLANNED"; then
+            echo "version=$PLANNED" >> "$GITHUB_OUTPUT"
+          elif [ -n "$tags" ]; then
+            echo "::error::built v$PLANNED but this commit was tagged: $tags"
+            exit 1
+          else
+            # main moved on while this run was building; the newer run releases.
+            echo "::notice::no release on this commit"
+          fi
+
+  publish:
+    needs: [build, release]
+    if: needs.release.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # OIDC: npm trusted publishing and provenance
+    steps:
+      # The platform builds first, the package users install last.
+      - uses: snomiao/rustify/actions/publish@releases/v1
+
+  verify:
+    needs: [build, publish]
+    uses: snomiao/rustify/.github/workflows/rust-npm-verify.yml@releases/v1
+    with:
+      # The same as the build's smoke test in rust-npm-release.yml; keep the
+      # two alike.
+      smoke: "[1] feat"
+      smoke-expect: Missing description (desc)
+      smoke-extra: |
+        [handback] feat . smoke => No files staged to commit.
+        [1] [handback] chore => cli-chore.js !> commit type not found
+        [1] [handback] docs => cli-docs.js !> commit type not found
+        [1] [handback] feat => cli-feat.js !> commit type not found
+        [1] [handback] fix => cli-fix.js !> commit type not found
+        [1] [handback] refactor => cli-refactor.js !> commit type not found
+        [1] [handback] styles => cli-styles.js !> commit type not found
